@@ -1,0 +1,932 @@
+# =============================================================================
+# hsens Beta 0.1 — LD2450 → Wiren Board MQTT + Home Assistant API
+# Плата: Lolin C3 Mini (ESP32-C3) + OLED SSD1306 72x40
+#
+# См. README.md в корне репозитория: схема подключения, первая прошивка,
+# настройка WiFi/MQTT через веб-форму, заведение в Wiren Board и Алису.
+# Полный список изменений относительно предыдущей версии — CHANGELOG.md.
+#
+# Кратко: провижининг WiFi/MQTT/OTA/веб-пароля через открытую точку доступа
+# "${devicename}-setup" + форму /wbprovision (секретов в этом файле нет —
+# только compile-time плейсхолдеры, реальные значения живут в NVS устройства
+# после настройки через форму). GPIO9 (кнопка BOOT платы) — 5-секундное
+# удержание сбрасывает WiFi/MQTT/OTA/веб-пароль, зон не трогает.
+# =============================================================================
+
+substitutions:
+  devicename: hsens-beta01     # отдельное имя узла/hostname — НЕ совпадает с msens (v4.1),
+                                # чтобы два конфига не сталкивались в сети/OTA/mDNS
+  friendly_name: "HSens Beta 0.1"
+  wb_dev: hsens-beta01          # отдельное имя MQTT-устройства в WB, тоже не пересекается с hsens
+  tx_pin_ld2450: GPIO21
+  rx_pin_ld2450: GPIO20
+
+esphome:
+  name: ${devicename}
+  friendly_name: ${friendly_name}
+  comment: "LD2450 -> Wiren Board (Beta 0.1: provisioning + debounce + diagnostics)"
+  platformio_options:
+    board_build.flash_mode: dio
+    board_build.flash_freq: 40m
+  project:
+    name: hsens.ld2450_wb
+    version: "Beta 0.1"
+  includes:
+    - includes/wb_provision.h
+    - includes/wb_zones.h
+  on_boot:
+    # ---------------------------------------------------------------------
+    # Провижининг: применяем сохранённые в NVS секреты к уже созданным (но
+    # ещё не запущенным) компонентам ДО того, как они сами попытаются
+    # подключиться/авторизоваться. Приоритет 900 — раньше зонного блока
+    # (600) и раньше WIFI(250)/AFTER_WIFI(200). Если "provisioned" ещё не
+    # выставлен (первое включение или после сброса BOOT-кнопкой) — просто
+    # остаёмся с пустым SSID, ESPHome автоматически поднимет только AP
+    # "${devicename}-setup" без пароля.
+    # ---------------------------------------------------------------------
+    - priority: 900
+      then:
+        - lambda: |-
+            // Всегда чистим STA-список ДО любых решений ниже — иначе на
+            // ЛЮБОЙ плате, где раньше стояла другая прошивка с уже рабочим
+            // WiFi (esp_wifi хранит последние SSID/пароль в своём отдельном
+            // флеш-разделе, независимо от НАШЕГО namespace "wbcfg" и не
+            // затирается OTA-перепрошивкой!), устройство тихо цепляется к
+            // старой сети вместо поднятия точки настройки. Обнаружено вживую
+            // при первой прошивке Beta 0.1 поверх 18b20.yaml — плата сама
+            // подключилась к домашней сети раньше, чем пользователь успел
+            // её настроить.
+            id(wifi_comp).clear_sta();
+
+            if (wbprov::is_provisioned()) {
+              esphome::wifi::WiFiAP sta1;
+              sta1.set_ssid(wbprov::get_str("wifi1_ssid"));
+              sta1.set_password(wbprov::get_str("wifi1_pass"));
+              sta1.set_priority(2);
+              id(wifi_comp).add_sta(sta1);
+
+              if (wbprov::get_bool("wifi2_enabled", false)) {
+                esphome::wifi::WiFiAP sta2;
+                sta2.set_ssid(wbprov::get_str("wifi2_ssid"));
+                sta2.set_password(wbprov::get_str("wifi2_pass"));
+                sta2.set_priority(1);
+                id(wifi_comp).add_sta(sta2);
+              }
+
+              id(mqtt_client).set_broker_address(wbprov::get_str("mqtt_host"));
+              id(mqtt_client).set_username(wbprov::get_str("mqtt_user"));
+              id(mqtt_client).set_password(wbprov::get_str("mqtt_pass"));
+            }
+
+            id(ws_base).set_auth_username(wbprov::get_str("web_user", "admin"));
+            id(ws_base).set_auth_password(wbprov::get_str("web_pass", "changeme-web"));
+            id(ota_esphome).set_auth_password(wbprov::get_str("ota_pass", "changeme-ota"));
+
+            // Провижининг-форма доступна ВСЕГДА (и по WiFi, и через AP) —
+            // удобно перепривязать устройство к другому брокеру/сети, не
+            // сбрасывая его полностью кнопкой BOOT.
+            wbprov::register_routes(id(ws_base));
+
+            // Счётчик аварийных перезагрузок (переживает reboot — global
+            // restore_value: yes). Считаем "аварийным" всё, кроме обычного
+            // включения по питанию и нашего же намеренного esp_restart()
+            // (SW-сброс используется и провижинингом, и кнопкой "Перезагрузить
+            // ESP" на /general — его в аварийные не пишем).
+            switch (esp_reset_reason()) {
+              case ESP_RST_PANIC:
+              case ESP_RST_INT_WDT:
+              case ESP_RST_TASK_WDT:
+              case ESP_RST_WDT:
+              case ESP_RST_BROWNOUT:
+                id(crash_count) += 1;
+                break;
+              default:
+                break;
+            }
+
+    # Приоритет 600 — до старта api:/mqtt: (WIFI=250, AFTER_WIFI=200), чтобы
+    # set_internal() применялся ДО того, как эти сервисы объявят сущности
+    # клиентам (единственный официально безопасный момент это делать).
+    - priority: 600
+      then:
+        - lambda: |-
+            wbz::load_all();
+
+            id(zone_bs0).set_internal(!wbz::zones[0].ha_en);
+            id(zone_bs1).set_internal(!wbz::zones[1].ha_en);
+            id(zone_bs2).set_internal(!wbz::zones[2].ha_en);
+            id(zone_bs3).set_internal(!wbz::zones[3].ha_en);
+            id(zone_bs4).set_internal(!wbz::zones[4].ha_en);
+            id(zone_bs5).set_internal(!wbz::zones[5].ha_en);
+            id(zone_bs6).set_internal(!wbz::zones[6].ha_en);
+            id(zone_bs7).set_internal(!wbz::zones[7].ha_en);
+            id(zone_bs8).set_internal(!wbz::zones[8].ha_en);
+            id(zone_bs9).set_internal(!wbz::zones[9].ha_en);
+            id(home_bs).set_internal(!wbz::home_ha_en);
+
+            id(bt_switch).set_internal(!wbz::mod_bt.ha);
+            id(multi_switch).set_internal(!wbz::mod_multi.ha);
+            id(baud_select).set_internal(!wbz::mod_baud.ha);
+            id(zonetype_select).set_internal(!wbz::mod_zonetype.ha);
+            id(presence_number).set_internal(!wbz::mod_presence.ha);
+            id(factory_btn).set_internal(!wbz::mod_factory.ha);
+            id(restart_btn).set_internal(!wbz::mod_restart.ha);
+            id(has_target_bs).set_internal(!wbz::mod_has_t.ha);
+            id(has_moving_bs).set_internal(!wbz::mod_has_m.ha);
+            id(has_still_bs).set_internal(!wbz::mod_has_s.ha);
+            id(mz1_x1).set_internal(!wbz::mod_modzones.ha);
+            id(mz1_y1).set_internal(!wbz::mod_modzones.ha);
+            id(mz1_x2).set_internal(!wbz::mod_modzones.ha);
+            id(mz1_y2).set_internal(!wbz::mod_modzones.ha);
+            id(mz2_x1).set_internal(!wbz::mod_modzones.ha);
+            id(mz2_y1).set_internal(!wbz::mod_modzones.ha);
+            id(mz2_x2).set_internal(!wbz::mod_modzones.ha);
+            id(mz2_y2).set_internal(!wbz::mod_modzones.ha);
+            id(mz3_x1).set_internal(!wbz::mod_modzones.ha);
+            id(mz3_y1).set_internal(!wbz::mod_modzones.ha);
+            id(mz3_x2).set_internal(!wbz::mod_modzones.ha);
+            id(mz3_y2).set_internal(!wbz::mod_modzones.ha);
+
+            wbz::apply_log_level();
+
+            // (Де)публикация WB-meta настроек модуля — вызывается и из
+            // publish_wb_meta, и из обработчика сохранения на /ha.
+            wbz::set_module_meta_cb([]() {
+              char nz[80];
+              snprintf(nz, sizeof(nz), "%d,%d,%d,%d;%d,%d,%d,%d;%d,%d,%d,%d",
+                       (int) id(mz1_x1).state, (int) id(mz1_y1).state, (int) id(mz1_x2).state, (int) id(mz1_y2).state,
+                       (int) id(mz2_x1).state, (int) id(mz2_y1).state, (int) id(mz2_x2).state, (int) id(mz2_y2).state,
+                       (int) id(mz3_x1).state, (int) id(mz3_y1).state, (int) id(mz3_x2).state, (int) id(mz3_y2).state);
+              wbz::publish_module_meta(id(mqtt_client), "${wb_dev}", id(bt_switch).state, id(multi_switch).state,
+                                       id(baud_select).state, id(zonetype_select).state, id(presence_number).state,
+                                       id(has_target_bs).state, id(has_moving_bs).state, id(has_still_bs).state, nz);
+            });
+
+            // JSON для страницы /general (динамика: сеть/память/аптайм/счётчики)
+            wbz::set_info_json_cb([]() -> std::string {
+              const char *reset;
+              switch (esp_reset_reason()) {
+                case ESP_RST_POWERON: reset = "включение питания"; break;
+                case ESP_RST_SW: reset = "программный сброс"; break;
+                case ESP_RST_PANIC: reset = "паника/исключение"; break;
+                case ESP_RST_INT_WDT:
+                case ESP_RST_TASK_WDT:
+                case ESP_RST_WDT: reset = "watchdog"; break;
+                case ESP_RST_DEEPSLEEP: reset = "выход из deep sleep"; break;
+                case ESP_RST_BROWNOUT: reset = "просадка питания"; break;
+                default: reset = "другое"; break;
+              }
+              float rssi = id(wifi_signal_db).state;
+              if (isnan(rssi)) rssi = 0;
+              char buf[640];
+              snprintf(buf, sizeof(buf),
+                       "{\"name\":\"${devicename}\",\"fw\":\"Beta 0.1\",\"esphome\":\"%s\",\"board\":\"lolin_c3_mini\","
+                       "\"mac\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"up\":%lu,\"heap\":%u,\"heap_min\":%u,"
+                       "\"reset\":\"%s\",\"wifi_disc\":%d,\"mqtt_disc\":%d,\"crash_count\":%d,\"radar\":%s}",
+                       ESPHOME_VERSION, esphome::get_mac_address_pretty().c_str(),
+                       id(ip_addr).has_state() ? id(ip_addr).state.c_str() : "-",
+                       (int) rssi, (unsigned long) (millis() / 1000), (unsigned) esp_get_free_heap_size(),
+                       (unsigned) esp_get_minimum_free_heap_size(), reset,
+                       id(wifi_disc_count), id(mqtt_disc_count), id(crash_count),
+                       id(uart_rx_active).state ? "true" : "false");
+              return std::string(buf);
+            });
+
+            wbz::init_web(id(ws_base), id(mqtt_client), "${wb_dev}");
+            wbz::init_ha_web(id(ws_base));
+            wbz::init_general_web(id(ws_base), id(mqtt_client), "${wb_dev}");
+
+esp32:
+  board: lolin_c3_mini
+  framework:
+    type: arduino
+    # POST-импорт конфигурации зон (/general/import) может прислать все 10
+    # зон разом — это больше, чем дефолтный буфер ESP-IDF httpd на тело
+    # запроса. Поднимаем лимит (тот же параметр, что ограничивал бы и
+    # /zones/save, если бы кто-то насоздавал зон с максимальным числом точек).
+    sdkconfig_options:
+      CONFIG_HTTPD_MAX_REQ_HDR_LEN: "4096"
+
+# Компилируем с DEBUG (это ПОТОЛОК доступных уровней), а фактический
+# рантайм-уровень задаётся на странице /general и хранится в NVS
+# (по умолчанию INFO). Логи видны в веб-морде ESPHome (serial отключён).
+logger:
+  baud_rate: 0
+  level: DEBUG
+
+wifi:
+  id: wifi_comp
+  fast_connect: false
+  power_save_mode: NONE     # НЕ включайте power save — растёт задержка/растут реконнекты
+  reboot_timeout: 0s        # не перезагружаться из-за отсутствия сети — иначе не успеете
+                            # открыть форму настройки на новом/ещё не привязанном устройстве
+
+  # Никаких статических networks здесь — заменены на wbprov::get_str(...)+
+  # id(wifi_comp).add_sta(...) в on_boot выше. Единственное, что остаётся
+  # статичным — открытая точка доступа настройки:
+  ap:
+    ssid: "${devicename}-setup"
+    # Пароль сознательно не задан → точка доступа ОТКРЫТАЯ.
+    # Подключитесь к ней и откройте http://192.168.4.1/wbprovision
+
+captive_portal:
+
+mdns:
+  # Включён (в отличие от кондиционерного конфига, где он не нужен) —
+  # у hsens нет api-less MQTT-only философии, а веб-морда зон/статуса
+  # реально удобнее по http://${devicename}.local, чем по IP наизусть.
+
+safe_mode:
+
+# Веб-морда ESP на порту 80: статус, ручное управление, OTA, провижининг-форма,
+# наши /status /zones /ha /general. web_server_base объявлен явно (id: ws_base),
+# чтобы и wbprov, и wbz могли добавить свои маршруты на ТОТ ЖЕ AsyncWebServer.
+web_server_base:
+  id: ws_base
+
+web_server:
+  web_server_base_id: ws_base
+  port: 80
+  version: 3
+  local: true
+  include_internal: true
+  auth:
+    # Реальные значения — из NVS (см. on_boot выше). Плейсхолдеры здесь
+    # только чтобы пройти валидацию конфига (непустая строка обязательна).
+    # ВАЖНО: этот auth защищает штатную страницу ESPHome ("/") — наши же
+    # /status /zones /ha /general /wbprovision зарегистрированы через
+    # add_handler_without_auth (см. wb_zones.h/wb_provision.h) и им НЕ
+    # закрыты паролем, ровно как было в v4.1. Если хотите закрыть и их —
+    # скажите отдельно, это лёгкая правка (обернуть их auth-проверкой по
+    # тем же wbprov::get_str("web_user"/"web_pass")).
+    username: "admin"
+    password: "changeme-web-placeholder"
+
+# Нативный API ESPHome для Home Assistant — параллельно с MQTT/WB, друг
+# другу не мешают. Без encryption (как было в v4.1) — если понадобится
+# защищённое подключение, добавьте encryption: key: отдельно.
+api:
+
+ota:
+  - platform: esphome
+    id: ota_esphome
+    # Плейсхолдер для ПЕРВОЙ заливки (совпадает с дефолтом, который on_boot
+    # применяет из NVS, пока устройство не провизионировано, см. README.md).
+    # На уже провизионированном устройстве реальный OTA-пароль — тот, что
+    # вы ввели в форму /wbprovision; перед повторной заливкой поменяйте эту
+    # строку на него (или на "changeme-ota", если поле оставляли пустым).
+    password: "changeme-ota"
+  - platform: web_server   # прошивка .bin через браузер
+
+globals:
+  - id: last_data_ms
+    type: unsigned long
+    restore_value: no
+    initial_value: '0'
+
+  # Счётчики диагностики — сбрасываются каждой перезагрузкой (подписаны в UI
+  # как "с загрузки"), НЕ хранятся в NVS: это про текущую сессию, а не
+  # исторический архив (для истории есть crash_count ниже).
+  - id: wifi_disc_count
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: mqtt_disc_count
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+  # Счётчик аварийных перезагрузок за всё время — переживает reboot
+  # (restore_value: yes = ESPHome сохраняет его в своей preferences-NVS
+  # автоматически, без нашего ручного nvs_* кода). Инкремент — в on_boot
+  # (priority 900) выше, по причине сброса.
+  - id: crash_count
+    type: int
+    restore_value: yes
+    initial_value: '0'
+
+# ---------------- MQTT: конвенция Wiren Board ----------------
+mqtt:
+  id: mqtt_client
+  broker: "0.0.0.0"     # плейсхолдер для валидации — реальный из NVS в on_boot (priority 900)
+  port: 1883
+  username: ""
+  password: ""
+  discovery: false
+  discover_ip: false
+  topic_prefix: "esphome/${devicename}"
+  log_topic: null
+
+  birth_message:
+    topic: /devices/${wb_dev}/meta/error
+    payload: ""
+    retain: true
+  will_message:
+    topic: /devices/${wb_dev}/meta/error
+    payload: "r"
+    retain: true
+  shutdown_message:
+    topic: /devices/${wb_dev}/meta/error
+    payload: "r"
+    retain: true
+
+  on_connect:
+    - script.execute: publish_wb_meta
+  on_disconnect:
+    - lambda: 'id(mqtt_disc_count) += 1;'
+
+  on_message:
+    - topic: /devices/${wb_dev}/controls/bluetooth/on
+      then:
+        - if:
+            condition:
+              lambda: 'return x == "1" || x == "ON" || x == "on" || x == "true";'
+            then:
+              - switch.turn_on: bt_switch
+            else:
+              - switch.turn_off: bt_switch
+
+    - topic: /devices/${wb_dev}/controls/multi_target/on
+      then:
+        - if:
+            condition:
+              lambda: 'return x == "1" || x == "ON" || x == "on" || x == "true";'
+            then:
+              - switch.turn_on: multi_switch
+            else:
+              - switch.turn_off: multi_switch
+
+    # Настройки модуля ниже — команда исполняется, только если для этого
+    # параметра включена галочка "в Wiren Board" на странице /ha (иначе
+    # молча игнорируем, WB-топик просто не должен был появиться в meta,
+    # но перестраховываемся и на уровне команды тоже).
+    - topic: /devices/${wb_dev}/controls/mod_baud/on
+      then:
+        - lambda: |-
+            if (!wbz::mod_baud.wb) return;
+            id(baud_select).make_call().set_option(x).perform();
+
+    - topic: /devices/${wb_dev}/controls/mod_zonetype/on
+      then:
+        - lambda: |-
+            if (!wbz::mod_zonetype.wb) return;
+            id(zonetype_select).make_call().set_option(x).perform();
+
+    - topic: /devices/${wb_dev}/controls/mod_presence_timeout/on
+      then:
+        - lambda: |-
+            if (!wbz::mod_presence.wb) return;
+            id(presence_number).make_call().set_value(atof(x.c_str())).perform();
+
+    - topic: /devices/${wb_dev}/controls/mod_factory_reset/on
+      then:
+        - lambda: |-
+            if (wbz::mod_factory.wb) id(factory_btn).press();
+
+    - topic: /devices/${wb_dev}/controls/mod_restart/on
+      then:
+        - lambda: |-
+            if (wbz::mod_restart.wb) id(restart_btn).press();
+
+    # Родные 3 зоны модуля одной строкой: "x1,y1,x2,y2;x1,y1,x2,y2;x1,y1,x2,y2"
+    - topic: /devices/${wb_dev}/controls/mod_native_zones/on
+      then:
+        - lambda: |-
+            if (!wbz::mod_modzones.wb) return;
+            esphome::number::Number *ns[12] = {id(mz1_x1), id(mz1_y1), id(mz1_x2), id(mz1_y2),
+                                               id(mz2_x1), id(mz2_y1), id(mz2_x2), id(mz2_y2),
+                                               id(mz3_x1), id(mz3_y1), id(mz3_x2), id(mz3_y2)};
+            size_t pos = 0, idx = 0;
+            while (pos < x.size() && idx < 12) {
+              size_t sep = x.find_first_of(",;", pos);
+              std::string tok = x.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos);
+              if (!tok.empty())
+                ns[idx]->make_call().set_value(atof(tok.c_str())).perform();
+              idx++;
+              if (sep == std::string::npos) break;
+              pos = sep + 1;
+            }
+
+# ---------------- UART + официальный компонент LD2450 ----------------
+uart:
+  id: uart_bus
+  tx_pin: ${tx_pin_ld2450}
+  rx_pin: ${rx_pin_ld2450}
+  baud_rate: 256000
+  parity: NONE
+  stop_bits: 1
+  data_bits: 8
+  rx_buffer_size: 256
+
+ld2450:
+  id: radar
+  uart_id: uart_bus
+  # Каждый разобранный кадр (~10 Гц): сенсоры уже обновлены (колбэк
+  # вызывается после публикации) — читаем их состояния и гоним в зонный
+  # движок. Публикации в WB отсюда происходят ТОЛЬКО при смене состояния
+  # зоны/«дома» — т.е. редко.
+  on_data:
+    then:
+      - lambda: |-
+          id(last_data_ms) = millis();
+          float xs[3] = {id(t1x).state, id(t2x).state, id(t3x).state};
+          float ys[3] = {id(t1y).state, id(t2y).state, id(t3y).state};
+          int16_t tx[3], ty[3];
+          bool tv[3];
+          for (int i = 0; i < 3; i++) {
+            tv[i] = wbz::valid_target(xs[i], ys[i]);
+            tx[i] = tv[i] ? (int16_t) xs[i] : 0;
+            ty[i] = tv[i] ? (int16_t) ys[i] : 0;
+          }
+          // Для холста /zones и /status — обновляем независимо от MQTT.
+          wbz::set_live_targets(tx, ty, tv);
+
+          // Пока MQTT не подключён, publish() тихо проваливается, но наши
+          // дедуп-трекеры (zone_pub/home_pub в wb_zones.h) всё равно
+          // пометят состояние как "уже отправлено" — и реальной повторной
+          // отправки после подключения уже не будет. Поэтому просто не
+          // трогаем зонный движок, пока соединения нет.
+          if (!id(mqtt_client).is_connected()) return;
+          wbz::process(id(mqtt_client), "${wb_dev}", tx, ty, tv);
+
+sensor:
+  # Все сенсоры радара internal: наружу через MQTT они НЕ публикуются,
+  # их состояния читают зонный движок и 1-секундный публикатор ниже.
+  - platform: ld2450
+    ld2450_id: radar
+    target_count:
+      id: tcount
+      name: "Targets"
+      internal: true
+    target_1:
+      x: { id: t1x, name: "T1X", internal: true }
+      y: { id: t1y, name: "T1Y", internal: true }
+    target_2:
+      x: { id: t2x, name: "T2X", internal: true }
+      y: { id: t2y, name: "T2Y", internal: true }
+    target_3:
+      x: { id: t3x, name: "T3X", internal: true }
+      y: { id: t3y, name: "T3Y", internal: true }
+
+  # RSSI — прямо в WB (retained), раз в 60 с
+  - platform: wifi_signal
+    id: wifi_signal_db
+    name: "RSSI"
+    update_interval: 60s
+    state_topic: /devices/${wb_dev}/controls/rssi
+
+# ---------------- Публикация целей в WB: 1 Гц, только изменения ----------------
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (!id(mqtt_client).is_connected()) return;
+          static std::string prev[3];
+          static int prev_cnt = -1;
+          static const char *ctl[3] = {"target1", "target2", "target3"};
+          float xs[3] = {id(t1x).state, id(t2x).state, id(t3x).state};
+          float ys[3] = {id(t1y).state, id(t2y).state, id(t3y).state};
+          int16_t tx[3], ty[3];
+          bool tv[3];
+          int cnt = 0;
+          char buf[24], topic[80];
+          for (int i = 0; i < 3; i++) {
+            tv[i] = wbz::valid_target(xs[i], ys[i]);
+            tx[i] = tv[i] ? (int16_t) xs[i] : 0;
+            ty[i] = tv[i] ? (int16_t) ys[i] : 0;
+            std::string s;
+            if (tv[i]) {
+              snprintf(buf, sizeof(buf), "%d;%d", (int) tx[i], (int) ty[i]);
+              s = buf;
+              cnt++;
+            } else {
+              s = "нет";
+            }
+            if (s != prev[i]) {
+              snprintf(topic, sizeof(topic), "/devices/%s/controls/%s", "${wb_dev}", ctl[i]);
+              id(mqtt_client).publish(topic, s.c_str(), s.size(), 0, true);
+              prev[i] = s;
+            }
+          }
+          if (cnt != prev_cnt) {
+            snprintf(buf, sizeof(buf), "%d", cnt);
+            id(mqtt_client).publish("/devices/${wb_dev}/controls/targets", buf, strlen(buf), 0, true);
+            prev_cnt = cnt;
+          }
+          // страховочный тик зонных hold/pre-таймеров (если радар замолчал)
+          wbz::process(id(mqtt_client), "${wb_dev}", tx, ty, tv);
+
+          // Здоровье радара наружу в WB (radar_online/radar_age_s).
+          bool online = id(uart_rx_active).state;
+          uint32_t age_ms = millis() - id(last_data_ms);
+          wbz::publish_radar_health(id(mqtt_client), "${wb_dev}", online, age_ms);
+
+          // Синхронизация с HA-сущностями (см. set_internal в on_boot) —
+          // publish_state сам дедуплицирует, лишней нагрузки на раз в сек. нет.
+          id(zone_bs0).publish_state(wbz::zone_pub[0] == '1');
+          id(zone_bs1).publish_state(wbz::zone_pub[1] == '1');
+          id(zone_bs2).publish_state(wbz::zone_pub[2] == '1');
+          id(zone_bs3).publish_state(wbz::zone_pub[3] == '1');
+          id(zone_bs4).publish_state(wbz::zone_pub[4] == '1');
+          id(zone_bs5).publish_state(wbz::zone_pub[5] == '1');
+          id(zone_bs6).publish_state(wbz::zone_pub[6] == '1');
+          id(zone_bs7).publish_state(wbz::zone_pub[7] == '1');
+          id(zone_bs8).publish_state(wbz::zone_pub[8] == '1');
+          id(zone_bs9).publish_state(wbz::zone_pub[9] == '1');
+          id(home_bs).publish_state(wbz::home_pub == '1');
+
+  # Индикатор активности UART для OLED + признак "радар жив" для WB/status
+  - interval: 200ms
+    then:
+      - lambda: |-
+          const bool active = (millis() - id(last_data_ms)) < 400;
+          if (id(uart_rx_active).state != active) id(uart_rx_active).publish_state(active);
+          if (id(uart_tx_active).state != active) id(uart_tx_active).publish_state(active);
+
+  # Переопубликация meta раз в 5 минут (самовосстановление карточки)
+  - interval: 5min
+    then:
+      - script.execute: publish_wb_meta
+
+# ---------------- Meta карточки WB ----------------
+script:
+  - id: publish_wb_meta
+    mode: restart
+    then:
+      - delay: 2s
+      - mqtt.publish:
+          topic: /devices/${wb_dev}/meta
+          payload: '{"driver":"esp32_ld2450","title":{"ru":"Датчик присутствия (Beta 0.1)","en":"Presence Sensor (Beta 0.1)"}}'
+          retain: true
+      - mqtt.publish:
+          topic: /devices/${wb_dev}/controls/targets/meta
+          payload: '{"type":"value","readonly":true,"min":0,"max":3,"order":1,"title":{"ru":"Целей в поле зрения","en":"Targets"}}'
+          retain: true
+      - mqtt.publish:
+          topic: /devices/${wb_dev}/controls/target1/meta
+          payload: '{"type":"text","readonly":true,"order":2,"title":{"ru":"Цель 1 (x;y мм)","en":"Target 1"}}'
+          retain: true
+      - mqtt.publish:
+          topic: /devices/${wb_dev}/controls/target2/meta
+          payload: '{"type":"text","readonly":true,"order":3,"title":{"ru":"Цель 2 (x;y мм)","en":"Target 2"}}'
+          retain: true
+      - mqtt.publish:
+          topic: /devices/${wb_dev}/controls/target3/meta
+          payload: '{"type":"text","readonly":true,"order":4,"title":{"ru":"Цель 3 (x;y мм)","en":"Target 3"}}'
+          retain: true
+      - mqtt.publish:
+          topic: /devices/${wb_dev}/controls/rssi/meta
+          payload: '{"type":"value","readonly":true,"order":40,"title":{"ru":"WiFi сигнал (дБм)","en":"WiFi RSSI"}}'
+          retain: true
+      # Зонные контролы + "кто-то дома" — (де)публикуются декларативно из
+      # текущего NVS-состояния (настраивается на http://<IP-ESP>/zones)
+      - lambda: |-
+          wbz::publish_meta(id(mqtt_client), "${wb_dev}");
+      # Настройки модуля — единый колбэк (регистрируется в on_boot), он же
+      # вызывается при сохранении на /ha, чтобы WB-часть применялась сразу.
+      - lambda: |-
+          wbz::call_module_meta_cb();
+      # Текущие координаты целей — форс-публикация (после чистки retained
+      # на брокере статус "нет"/координаты иначе восстановился бы только
+      # при следующем изменении).
+      - lambda: |-
+          static const char *ctl[3] = {"target1", "target2", "target3"};
+          float xs[3] = {id(t1x).state, id(t2x).state, id(t3x).state};
+          float ys[3] = {id(t1y).state, id(t2y).state, id(t3y).state};
+          char buf[24], topic[80];
+          int cnt = 0;
+          for (int i = 0; i < 3; i++) {
+            std::string s;
+            if (wbz::valid_target(xs[i], ys[i])) {
+              snprintf(buf, sizeof(buf), "%d;%d", (int) xs[i], (int) ys[i]);
+              s = buf;
+              cnt++;
+            } else {
+              s = "нет";
+            }
+            snprintf(topic, sizeof(topic), "/devices/%s/controls/%s", "${wb_dev}", ctl[i]);
+            id(mqtt_client).publish(topic, s.c_str(), s.size(), 0, true);
+          }
+          snprintf(buf, sizeof(buf), "%d", cnt);
+          id(mqtt_client).publish("/devices/${wb_dev}/controls/targets", buf, strlen(buf), 0, true);
+
+# ---------------- Переключатели самого модуля LD2450 (Bluetooth, single/multi) ----------------
+# internal: не задаём статически — реальное значение выставляется в on_boot
+# из NVS (см. wbz::mod_*.ha), см. пояснение в шапке wb_zones.h.
+switch:
+  - platform: ld2450
+    ld2450_id: radar
+    bluetooth:
+      id: bt_switch
+      name: "LD2450 Bluetooth"
+      on_turn_on:
+        - lambda: 'if (wbz::mod_bt.wb) id(mqtt_client).publish("/devices/${wb_dev}/controls/bluetooth", "1", 1, 0, true);'
+      on_turn_off:
+        - lambda: 'if (wbz::mod_bt.wb) id(mqtt_client).publish("/devices/${wb_dev}/controls/bluetooth", "0", 1, 0, true);'
+    # ВКЛ = до 3 целей одновременно (как сейчас). ВЫКЛ = одноцелевой режим —
+    # иногда даёт более стабильные координаты, если у вас почти всегда 1
+    # человек в комнате (меньше "прыжков" из-за путаницы между целями).
+    multi_target:
+      id: multi_switch
+      name: "LD2450 Multi-target"
+      on_turn_on:
+        - lambda: 'if (wbz::mod_multi.wb) id(mqtt_client).publish("/devices/${wb_dev}/controls/multi_target", "1", 1, 0, true);'
+      on_turn_off:
+        - lambda: 'if (wbz::mod_multi.wb) id(mqtt_client).publish("/devices/${wb_dev}/controls/multi_target", "0", 1, 0, true);'
+
+  # NEW: тумблер OLED-экрана — на /general (и заодно доступен как обычный
+  # ESPHome-переключатель, если захотите повесить на HA/WB тоже).
+  - platform: template
+    id: oled_switch
+    name: "OLED Display"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_on_action:
+      - lambda: |-
+          wbz::oled_on = true;
+          wbz::nvs_put_bool_("oled_on", true);
+    turn_off_action:
+      - lambda: |-
+          wbz::oled_on = false;
+          wbz::nvs_put_bool_("oled_on", false);
+
+# ---------------- select: скорость UART и режим родных зон модуля -------------
+select:
+  - platform: ld2450
+    ld2450_id: radar
+    baud_rate:
+      id: baud_select
+      name: "LD2450 Baud Rate"
+      on_value:
+        then:
+          - lambda: |-
+              if (wbz::mod_baud.wb)
+                id(mqtt_client).publish("/devices/${wb_dev}/controls/mod_baud", x, 0, true);
+    zone_type:
+      id: zonetype_select
+      name: "LD2450 Zone Type"
+      on_value:
+        then:
+          - lambda: |-
+              if (wbz::mod_zonetype.wb)
+                id(mqtt_client).publish("/devices/${wb_dev}/controls/mod_zonetype", x, 0, true);
+
+# ---------------- number: presence timeout + координаты 3 родных зон модуля ---
+number:
+  - platform: ld2450
+    ld2450_id: radar
+    presence_timeout:
+      id: presence_number
+      name: "LD2450 Presence Timeout"
+      on_value:
+        then:
+          - lambda: |-
+              if (wbz::mod_presence.wb) {
+                std::string v = to_string((int) x);
+                id(mqtt_client).publish("/devices/${wb_dev}/controls/mod_presence_timeout", v, 0, true);
+              }
+    zone_1: { x1: { id: mz1_x1, name: "LD2450 Zone1 X1" }, y1: { id: mz1_y1, name: "LD2450 Zone1 Y1" },
+              x2: { id: mz1_x2, name: "LD2450 Zone1 X2" }, y2: { id: mz1_y2, name: "LD2450 Zone1 Y2" } }
+    zone_2: { x1: { id: mz2_x1, name: "LD2450 Zone2 X1" }, y1: { id: mz2_y1, name: "LD2450 Zone2 Y1" },
+              x2: { id: mz2_x2, name: "LD2450 Zone2 X2" }, y2: { id: mz2_y2, name: "LD2450 Zone2 Y2" } }
+    zone_3: { x1: { id: mz3_x1, name: "LD2450 Zone3 X1" }, y1: { id: mz3_y1, name: "LD2450 Zone3 Y1" },
+              x2: { id: mz3_x2, name: "LD2450 Zone3 X2" }, y2: { id: mz3_y2, name: "LD2450 Zone3 Y2" } }
+
+# ---------------- button: factory reset / restart модуля ----------------------
+button:
+  - platform: ld2450
+    ld2450_id: radar
+    factory_reset:
+      id: factory_btn
+      name: "LD2450 Factory Reset"
+    restart:
+      id: restart_btn
+      name: "LD2450 Restart"
+
+# ---------------- Всё ниже — как в v4.1 (OLED + DIN) + провижининг-кнопка -----
+binary_sensor:
+  - platform: template
+    id: uart_rx_active
+    internal: true
+  - platform: template
+    id: uart_tx_active
+    internal: true
+
+  # Занятость зон (0-9) и "кто-то дома" — реальные сущности ESPHome (а не
+  # только "голый" mqtt.publish), чтобы ими можно было управлять видимостью
+  # в Home Assistant через set_internal() в on_boot. Состояние им выставляет
+  # wb_zones.h::process() косвенно через MQTT — но т.к. Home Assistant узнаёт
+  # состояние по api:, а не по MQTT, продублируем publish_state() тут же.
+  - platform: template
+    id: zone_bs0
+    name: "Зона 1"
+    device_class: occupancy
+  - platform: template
+    id: zone_bs1
+    name: "Зона 2"
+    device_class: occupancy
+  - platform: template
+    id: zone_bs2
+    name: "Зона 3"
+    device_class: occupancy
+  - platform: template
+    id: zone_bs3
+    name: "Зона 4"
+    device_class: occupancy
+  - platform: template
+    id: zone_bs4
+    name: "Зона 5"
+    device_class: occupancy
+  - platform: template
+    id: zone_bs5
+    name: "Зона 6"
+    device_class: occupancy
+  - platform: template
+    id: zone_bs6
+    name: "Зона 7"
+    device_class: occupancy
+  - platform: template
+    id: zone_bs7
+    name: "Зона 8"
+    device_class: occupancy
+  - platform: template
+    id: zone_bs8
+    name: "Зона 9"
+    device_class: occupancy
+  - platform: template
+    id: zone_bs9
+    name: "Зона 10"
+    device_class: occupancy
+  - platform: template
+    id: home_bs
+    name: "Кто-то дома"
+    device_class: occupancy
+
+  # Встроенные в сам модуль индикаторы (движение/неподвижность) — read-only,
+  # модуль считает их сам.
+  - platform: ld2450
+    ld2450_id: radar
+    has_target:
+      id: has_target_bs
+      name: "LD2450 Has Target"
+      on_state:
+        then:
+          - lambda: |-
+              if (wbz::mod_has_t.wb)
+                id(mqtt_client).publish("/devices/${wb_dev}/controls/mod_has_target", x ? "1" : "0", 1, 0, true);
+    has_moving_target:
+      id: has_moving_bs
+      name: "LD2450 Has Moving Target"
+      on_state:
+        then:
+          - lambda: |-
+              if (wbz::mod_has_m.wb)
+                id(mqtt_client).publish("/devices/${wb_dev}/controls/mod_has_moving", x ? "1" : "0", 1, 0, true);
+    has_still_target:
+      id: has_still_bs
+      name: "LD2450 Has Still Target"
+      on_state:
+        then:
+          - lambda: |-
+              if (wbz::mod_has_s.wb)
+                id(mqtt_client).publish("/devices/${wb_dev}/controls/mod_has_still", x ? "1" : "0", 1, 0, true);
+
+  - platform: gpio
+    id: din8
+    name: "DIN GPIO8"
+    internal: true
+    pin:
+      number: GPIO8
+      mode: { input: true }
+      ignore_strapping_warning: true
+    filters: [ delayed_on: 10ms, delayed_off: 10ms ]
+
+  # GPIO9 ПЕРЕИСПОЛЬЗОВАН (см. предупреждение в шапке файла): в v4.1 тут был
+  # обычный "DIN GPIO9". На Lolin C3 Mini это штатная кнопка BOOT на плате —
+  # удержание 5 секунд стирает ТОЛЬКО наш wbprov-namespace (WiFi/MQTT/OTA/
+  # веб-пароль) и перезагружает плату, зоны (namespace wbz/"hzones") не
+  # трогает. Если у вас физически что-то ещё подключено к GPIO9 — скажите
+  # до прошивки, вернём отдельный DIN.
+  - platform: gpio
+    id: bs_factory_reset_button
+    internal: true
+    pin:
+      number: GPIO9
+      mode: INPUT_PULLUP
+      inverted: true
+      ignore_strapping_warning: true
+    filters:
+      - delayed_on: 5s
+    on_press:
+      then:
+        - lambda: |-
+            wbprov::factory_reset();
+        - delay: 200ms
+        - lambda: |-
+            esp_restart();
+
+  - platform: gpio
+    id: din10
+    name: "DIN GPIO10"
+    internal: true
+    pin:
+      number: GPIO10
+      mode: { input: true }
+    filters: [ delayed_on: 10ms, delayed_off: 10ms ]
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      id: ip_addr
+      name: "Device IP"
+      internal: true
+
+light:
+  - platform: status_led
+    name: sys_status
+    pin: GPIO2
+    internal: true
+    restore_mode: ALWAYS_OFF
+
+i2c:
+  sda: GPIO5
+  scl: GPIO6
+  scan: true
+  frequency: 100000
+
+display:
+  - platform: ssd1306_i2c
+    model: "SSD1306 72x40"
+    address: 0x3C
+    update_interval: 750ms
+    brightness: 1.0
+    contrast: 100%
+    invert: false
+    lambda: |-
+      it.clear();
+      if (!wbz::oled_on) return;   // NEW: тумблер OLED — просто не рисуем ничего
+      // Wi-Fi
+      int rssi = int(id(wifi_signal_db).state);
+      int pct  = (rssi <= -90) ? 0 : (rssi >= -50) ? 100 : (rssi + 90) * 100 / 40;
+      int bars = (pct * 6 + 99) / 100;
+      const int bw = 4, bg = 1, hmax = 10;
+      const int total_w = 6*bw + 5*bg;
+      const int start_x = 72 - total_w;
+      const int base_y  = 10;
+      for (int i = 0; i < 6; i++) {
+        int h = (i + 1) * hmax / 6;
+        int x0 = start_x + i * (bw + bg);
+        int y0 = base_y - h;
+        if (i < bars) it.filled_rectangle(x0, y0, bw, h, COLOR_ON);
+        else          it.rectangle(x0, y0, bw, h, COLOR_ON);
+      }
+      // Центр: R T 8 9 10
+      const int sq = 7; const int sg = 4; const int count = 5;
+      const int band_w = count*sq + (count-1)*sg;
+      const int left_x = (72 - band_w) / 2;
+      const int sq_y   = 22;
+      auto draw_square = [&](int x, int y, bool filled) {
+        if (filled) it.filled_rectangle(x, y, sq, sq, COLOR_ON);
+        else        it.rectangle(x, y, sq, sq, COLOR_ON);
+      };
+      bool rx_active = id(uart_rx_active).state;
+      bool tx_active = id(uart_tx_active).state;
+      draw_square(left_x + 0*(sq+sg), sq_y, rx_active);
+      draw_square(left_x + 1*(sq+sg), sq_y, tx_active);
+      draw_square(left_x + 2*(sq+sg), sq_y, id(din8).state);
+      draw_square(left_x + 3*(sq+sg), sq_y, id(bs_factory_reset_button).state);
+      draw_square(left_x + 4*(sq+sg), sq_y, id(din10).state);
+      // микро-глифы
+      const uint8_t glyphs[12][6] = {
+        {0b0110,0b1001,0b1001,0b1001,0b1001,0b0110},{0b0010,0b0110,0b0010,0b0010,0b0010,0b0111},
+        {0b0110,0b1001,0b0001,0b0010,0b0100,0b1111},{0b1110,0b0001,0b0110,0b0001,0b1001,0b0110},
+        {0b0001,0b0011,0b0101,0b1111,0b0001,0b0001},{0b1111,0b1000,0b1110,0b0001,0b1001,0b0110},
+        {0b0110,0b1000,0b1110,0b1001,0b1001,0b0110},{0b1111,0b0001,0b0010,0b0100,0b0100,0b0100},
+        {0b0110,0b1001,0b1001,0b0110,0b1001,0b0110},{0b0110,0b1001,0b1001,0b0111,0b0001,0b0110},
+        {0b1110,0b1001,0b1110,0b1010,0b1001,0b1001},{0b1111,0b0100,0b0100,0b0100,0b0100,0b0100}
+      };
+      auto draw_char = [&](int x, int y, char c) {
+        int idx = -1;
+        if (c >= '0' && c <= '9') idx = c - '0';
+        else if (c == 'R') idx = 10;
+        else if (c == 'T') idx = 11;
+        if (idx < 0) return;
+        for (int r = 0; r < 6; r++) {
+          uint8_t bits = glyphs[idx][r];
+          for (int col = 0; col < 4; col++) {
+            if (bits & (1 << (3 - col))) it.draw_pixel_at(x + col, y + r, COLOR_ON);
+          }
+        }
+      };
+      auto draw_text = [&](int x, int y, const std::string &s) {
+        int cx = x; for (char ch : s) { draw_char(cx, y, ch); cx += 5; }
+      };
+      int label_y = sq_y - 7;
+      draw_text(left_x + 0*(sq+sg) + 1, label_y, "R");
+      draw_text(left_x + 1*(sq+sg) + 1, label_y, "T");
+      draw_text(left_x + 2*(sq+sg) + 1, label_y, "8");
+      draw_text(left_x + 3*(sq+sg) + 1, label_y, "9");
+      draw_text(left_x + 4*(sq+sg) - 1, label_y, "10");
+      // IP
+      std::string ip = id(ip_addr).has_state() ? id(ip_addr).state.c_str() : std::string("0.0.0.0");
+      draw_text(1, 40 - 6, ip);
