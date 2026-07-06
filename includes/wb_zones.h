@@ -143,6 +143,10 @@ struct RuntimeZone {
   uint16_t pre_s = 0;  // NEW: подтверждение перед срабатыванием, 0 = как раньше
   bool wb_en = true;
   bool ha_en = false;
+  bool excl = false;  // NEW: зона исключения — цели внутри игнорируются везде
+                       // (не считаются присутствием, не публикуются, не входят
+                       // в targets/target1..3), полезно против фантомных целей
+                       // радара в фиксированной точке (мебель, отражение и т.п.)
   bool active() const { return pts.size() >= 3; }
 };
 
@@ -230,6 +234,7 @@ inline void load_all() {
     zones[i].pre_s = (uint16_t) nvs_get_int_(zk(i, "pr").c_str(), 0);
     zones[i].wb_en = nvs_get_bool_(zk(i, "wb").c_str(), true);
     zones[i].ha_en = nvs_get_bool_(zk(i, "ha").c_str(), false);
+    zones[i].excl = nvs_get_bool_(zk(i, "ex").c_str(), false);
   }
   home_wb_en = nvs_get_bool_("home_wb", true);
   home_ha_en = nvs_get_bool_("home_ha", false);
@@ -274,12 +279,13 @@ inline void apply_log_level() {
 }
 
 inline void save_zone(size_t i, const std::string &name, const std::vector<Pt> &pts, uint16_t hold_s, uint16_t pre_s,
-                      bool wb_en) {
+                      bool wb_en, bool excl) {
   nvs_put(zk(i, "nm").c_str(), name);
   nvs_put(zk(i, "pt").c_str(), encode_points(pts));
   nvs_put_int_(zk(i, "ho").c_str(), hold_s);
   nvs_put_int_(zk(i, "pr").c_str(), pre_s);
   nvs_put_bool_(zk(i, "wb").c_str(), wb_en);
+  nvs_put_bool_(zk(i, "ex").c_str(), excl);
 }
 
 // ------------------------------- Геометрия -----------------------------------
@@ -327,6 +333,24 @@ inline bool valid_target(float x, float y) {
   return true;
 }
 
+// NEW: зоны исключения — гасят tv[j] для любой цели, попавшей в полигон
+// зоны с excl=true. Вызывать СРАЗУ после расчёта tv[] (до set_live_targets,
+// если хотите видеть игнорируемую точку на холсте для отладки — тогда сюда
+// передавайте копию массива; если хотите не видеть её вовсе — вызывайте до
+// set_live_targets). Единожды отфильтрованный tv[] дальше используют И
+// process() (зоны/дом), И код публикации targets/target1..3 в yaml — цель
+// внутри исключающей зоны нигде не всплывёт.
+inline void apply_exclusion(const int16_t tx[3], const int16_t ty[3], bool tv[3]) {
+  for (size_t i = 0; i < NZONES; i++) {
+    if (!zones[i].active() || !zones[i].excl)
+      continue;
+    for (int j = 0; j < 3; j++) {
+      if (tv[j] && point_in_polygon(zones[i].pts, tx[j], ty[j]))
+        tv[j] = false;
+    }
+  }
+}
+
 // Общая функция для стейт-машины "pre_s подтверждение + hold_s удержание".
 // last_seen/confirm_since — состояние конкретной зоны или "дома" (по ссылке).
 // occ — сырое обнаружение в эту секунду. pre_s/hold_s — пороги в секундах.
@@ -372,7 +396,7 @@ inline void process(esphome::mqtt::MQTTClientComponent *mq, const char *dev, con
   home_pub = home_now;
 
   for (size_t i = 0; i < NZONES; i++) {
-    if (!zones[i].active())
+    if (!zones[i].active() || zones[i].excl)
       continue;
     bool occ = false;
     for (int j = 0; j < 3; j++) {
@@ -410,7 +434,7 @@ inline void publish_meta(esphome::mqtt::MQTTClientComponent *mq, const char *dev
   char topic[112], payload[256], ctl[8];
   for (size_t i = 0; i < NZONES; i++) {
     snprintf(ctl, sizeof(ctl), "zone%u", (unsigned) i);
-    if (zones[i].active() && zones[i].wb_en) {
+    if (zones[i].active() && zones[i].wb_en && !zones[i].excl) {
       std::string title = zones[i].name.empty() ? (std::string("Зона ") + std::to_string(i + 1)) : zones[i].name;
       snprintf(topic, sizeof(topic), "/devices/%s/controls/%s/meta", dev, ctl);
       snprintf(payload, sizeof(payload),
@@ -712,6 +736,13 @@ inline std::string build_zones_page() {
        "</div>"
        "<div class='field'><span class='flabel'>Имя</span>"
        "<span class='fctrl'><input id='nm' type='text' maxlength='23'></span></div>"
+       "<div class='field'><span class='flabel'></span>"
+       "<span class='fctrl'><label style='margin:0'><input id='excl' type='checkbox' "
+       "onchange='toggleExcl()'> Зона исключения</label></span></div>"
+       "<p class='hint' id='exclhint'>Цели внутри зоны исключения полностью игнорируются — не считаются"
+       " присутствием нигде (ни в «дома», ни в обычных зонах, ни в счётчике целей). Используйте для"
+       " фантомной/ложной цели, которую радар видит в одной и той же точке (мебель, отражение).</p>"
+       "<div id='normalFields'>"
        "<div class='field'><span class='flabel'>Подтверждение, с</span>"
        "<span class='fctrl'><input id='pr' type='number' min='0' max='60' value='0'></span></div>"
        "<div class='field'><span class='flabel'>Удержание, с</span>"
@@ -721,6 +752,7 @@ inline std::string build_zones_page() {
        "в Wiren Board</label></span></div>"
        "<p class='hint'>«Подтверждение» — сколько секунд цель должна непрерывно находиться в зоне, прежде чем"
        " зона перейдёт в «занято» (фильтр ложных срабатываний/дребезга). 0 — как раньше, мгновенно.</p>"
+       "</div>"
        "<div class='actions'><span id='msg'></span>"
        "<button type='button' onclick='saveZone()'>Сохранить зону</button></div>"
        "</fieldset>"
@@ -748,7 +780,8 @@ inline std::string build_zones_page() {
     if (i)
       p += ",";
     p += "{nm:\"" + js_esc(zones[i].name) + "\",ho:" + std::to_string(zones[i].hold_s) +
-         ",pr:" + std::to_string(zones[i].pre_s) + ",wb:" + (zones[i].wb_en ? "true" : "false") + ",pts:[";
+         ",pr:" + std::to_string(zones[i].pre_s) + ",wb:" + (zones[i].wb_en ? "true" : "false") +
+         ",excl:" + (zones[i].excl ? "true" : "false") + ",pts:[";
     for (size_t k = 0; k < zones[i].pts.size(); k++) {
       if (k)
         p += ",";
@@ -762,7 +795,7 @@ inline std::string build_zones_page() {
 var cv=document.getElementById('c'), ctx=cv.getContext('2d');
 var CV=720, CV2=CV/2;
 var sel=document.getElementById('zsel');
-function selLabel(i){ return 'Зона '+(i+1)+(Z[i].nm?' — '+Z[i].nm:''); }
+function selLabel(i){ return (Z[i].excl?'⛔ ':'')+'Зона '+(i+1)+(Z[i].nm?' — '+Z[i].nm:''); }
 for (var i=0;i<10;i++){ var o=document.createElement('option'); o.value=i; o.text=selLabel(i); sel.appendChild(o); }
 var cur=0, live={t:[]};
 
@@ -809,16 +842,25 @@ function draw(){
   // датчик
   ctx.fillStyle='#5b9dff'; ctx.beginPath(); ctx.arc(s0[0],s0[1],7,0,7); ctx.fill();
 
-  // остальные зоны (бледно), текущая (ярко)
+  // остальные зоны (бледно), текущая (ярко); зоны исключения — оранжевым,
+  // чтобы визуально не путать с обычными зонами присутствия.
   for (var zi=0; zi<10; zi++){
     var pts=Z[zi].pts;
     if (pts.length<1) continue;
     var curz = (zi===cur);
+    var isExcl = Z[zi].excl;
+    var mainClr = isExcl ? '#ff9f45' : '#5b9dff';
     ctx.beginPath();
     for (var i=0;i<pts.length;i++){ var q=mm2px(pts[i][0],pts[i][1]); if(i===0) ctx.moveTo(q[0],q[1]); else ctx.lineTo(q[0],q[1]); }
     if (pts.length>=3) ctx.closePath();
-    if (pts.length>=3){ ctx.fillStyle = curz?'rgba(91,157,255,.30)':'rgba(255,255,255,.06)'; ctx.fill(); }
-    ctx.strokeStyle = curz?'#5b9dff':'rgba(255,255,255,.35)'; ctx.lineWidth = curz?2.5:1.5; ctx.stroke();
+    if (pts.length>=3){
+      ctx.fillStyle = curz ? (isExcl?'rgba(255,159,69,.30)':'rgba(91,157,255,.30)') : 'rgba(255,255,255,.06)';
+      ctx.fill();
+    }
+    ctx.strokeStyle = curz?mainClr:'rgba(255,255,255,.35)'; ctx.lineWidth = curz?2.5:1.5;
+    if (isExcl) ctx.setLineDash([6,4]); else ctx.setLineDash([]);
+    ctx.stroke();
+    ctx.setLineDash([]);
     if (curz){
       ctx.fillStyle='#ff4d4d';
       for (var i=0;i<pts.length;i++){ var q=mm2px(pts[i][0],pts[i][1]); ctx.beginPath(); ctx.arc(q[0],q[1],5,0,7); ctx.fill(); }
@@ -846,11 +888,18 @@ cv.addEventListener('mousemove', function(ev){
 
 function clearPts(){ Z[cur].pts=[]; draw(); }
 function undoPt(){ Z[cur].pts.pop(); draw(); }
+function toggleExcl(){
+  var excl=document.getElementById('excl').checked;
+  document.getElementById('normalFields').style.display = excl ? 'none' : '';
+  document.getElementById('exclhint').style.display = excl ? '' : 'none';
+}
 function loadForm(){
   document.getElementById('nm').value=Z[cur].nm;
   document.getElementById('ho').value=Z[cur].ho;
   document.getElementById('pr').value=Z[cur].pr;
   document.getElementById('wb').checked=Z[cur].wb;
+  document.getElementById('excl').checked=Z[cur].excl;
+  toggleExcl();
   draw();
 }
 sel.addEventListener('change', function(){ cur=parseInt(sel.value); loadForm(); });
@@ -861,8 +910,10 @@ function saveZone(){
   Z[cur].ho=parseInt(document.getElementById('ho').value)||10;
   Z[cur].pr=parseInt(document.getElementById('pr').value)||0;
   Z[cur].wb=document.getElementById('wb').checked;
+  Z[cur].excl=document.getElementById('excl').checked;
   var body='what=zone&zone='+cur+'&nm='+encodeURIComponent(Z[cur].nm)+'&ho='+Z[cur].ho+'&pr='+Z[cur].pr+
-           '&wb='+(Z[cur].wb?'1':'0')+'&pts='+encodeURIComponent(Z[cur].pts.map(function(q){return q[0]+','+q[1];}).join(';'));
+           '&wb='+(Z[cur].wb?'1':'0')+'&excl='+(Z[cur].excl?'1':'0')+
+           '&pts='+encodeURIComponent(Z[cur].pts.map(function(q){return q[0]+','+q[1];}).join(';'));
   fetch('/zones/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})
     .then(function(r){ if(!r.ok) throw 0; return r.text(); })
     .then(function(){ sel.options[cur].text=selLabel(cur);
@@ -966,8 +1017,9 @@ class ZonesSaveHandler : public esphome::web_server_idf::AsyncWebHandler {
       if (pr > 60)
         pr = 60;
       bool wb_en = get_param_or(request, "wb", "0") == "1";
+      bool excl = get_param_or(request, "excl", "0") == "1";
       std::vector<Pt> pts = decode_points(get_param_or(request, "pts", ""));
-      save_zone(i, nm, pts, (uint16_t) ho, (uint16_t) pr, wb_en);
+      save_zone(i, nm, pts, (uint16_t) ho, (uint16_t) pr, wb_en, excl);
     }
     load_all();
     publish_meta(mq_, dev_);
@@ -1033,6 +1085,8 @@ inline std::string build_ha_page() {
        "<p class='hint'>Их WB-галочки — на странице <a href='/zones'>Зоны</a>.</p>"
        "<div class='grid'>";
   for (size_t i = 0; i < NZONES; i++) {
+    if (zones[i].excl)
+      continue;  // зоны исключения ничего не публикуют — нечего показывать в HA
     std::string label =
         "Зона " + std::to_string(i + 1) + (zones[i].name.empty() ? "" : (" (" + esc(zones[i].name) + ")"));
     char nm[10];
@@ -1266,8 +1320,8 @@ inline std::string export_zones_json() {
     if (i)
       j += ",";
     j += "{\"nm\":\"" + js_esc(zones[i].name) + "\",\"ho\":" + std::to_string(zones[i].hold_s) +
-         ",\"pr\":" + std::to_string(zones[i].pre_s) + ",\"wb\":" + (zones[i].wb_en ? "true" : "false") + ",\"pt\":\"" +
-         encode_points(zones[i].pts) + "\"}";
+         ",\"pr\":" + std::to_string(zones[i].pre_s) + ",\"wb\":" + (zones[i].wb_en ? "true" : "false") +
+         ",\"excl\":" + (zones[i].excl ? "true" : "false") + ",\"pt\":\"" + encode_points(zones[i].pts) + "\"}";
   }
   j += "]}";
   return j;
@@ -1328,8 +1382,9 @@ inline bool import_zones_json(const std::string &body) {
     long ho = find_num("ho", obj);
     long pr = find_num("pr", obj);
     bool wb_en = find_bool("wb", obj) == 1;
+    bool excl = find_bool("excl", obj) == 1;
     std::string pt = find_str("pt", obj);
-    save_zone(i, nm, decode_points(pt), (uint16_t) (ho < 0 ? 10 : ho), (uint16_t) (pr < 0 ? 0 : pr), wb_en);
+    save_zone(i, nm, decode_points(pt), (uint16_t) (ho < 0 ? 10 : ho), (uint16_t) (pr < 0 ? 0 : pr), wb_en, excl);
     pos = obj_end + 1;
   }
   return true;
