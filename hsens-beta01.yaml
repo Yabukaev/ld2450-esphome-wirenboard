@@ -18,19 +18,19 @@ substitutions:
                                 # чтобы два конфига не сталкивались в сети/OTA/mDNS
   friendly_name: "HSens Beta 0.1"
   wb_dev: hsens-beta01          # отдельное имя MQTT-устройства в WB, тоже не пересекается с hsens
-  tx_pin_ld2450: GPIO21
-  rx_pin_ld2450: GPIO20
+  tx_pin_ld2454: GPIO21
+  rx_pin_ld2454: GPIO20
 
 esphome:
   name: ${devicename}
   friendly_name: ${friendly_name}
-  comment: "LD2450 -> Wiren Board (Beta 0.1: provisioning + debounce + diagnostics)"
+  comment: "LD2454 -> Wiren Board (spatial tracking, zones, provisioning and diagnostics)"
   platformio_options:
     board_build.flash_mode: dio
     board_build.flash_freq: 40m
   project:
-    name: hsens.ld2450_wb
-    version: "Beta 0.1"
+    name: hsens.ld2454_wb
+    version: "1.0"
   includes:
     - includes/wb_provision.h
     - includes/wb_zones.h
@@ -406,71 +406,54 @@ mqtt:
               pos = sep + 1;
             }
 
-# ---------------- UART + официальный компонент LD2450 ----------------
+# LD2454 is not yet included in ESPHome core. This pins the maintained
+# external component used by this project.
+external_components:
+  - source:
+      type: git
+      url: https://github.com/Sundancer78/esphome-ld2454
+      ref: main
+    components: [ld2454]
+
+# ---------------- UART + LD2454 component ----------------
 uart:
   id: uart_bus
-  tx_pin: ${tx_pin_ld2450}
-  rx_pin: ${rx_pin_ld2450}
+  tx_pin: ${tx_pin_ld2454}
+  rx_pin: ${rx_pin_ld2454}
   baud_rate: 256000
   parity: NONE
   stop_bits: 1
   data_bits: 8
   rx_buffer_size: 256
 
-ld2450:
+ld2454:
   id: radar
   uart_id: uart_bus
-  # Каждый разобранный кадр (~10 Гц): сенсоры уже обновлены (колбэк
-  # вызывается после публикации) — читаем их состояния и гоним в зонный
-  # движок. Публикации в WB отсюда происходят ТОЛЬКО при смене состояния
-  # зоны/«дома» — т.е. редко.
-  on_data:
-    then:
-      - lambda: |-
-          id(last_data_ms) = millis();
-          float xs[3] = {id(t1x).state, id(t2x).state, id(t3x).state};
-          float ys[3] = {id(t1y).state, id(t2y).state, id(t3y).state};
-          int16_t tx[3], ty[3];
-          bool tv[3];
-          for (int i = 0; i < 3; i++) {
-            tv[i] = wbz::valid_target(xs[i], ys[i]);
-            tx[i] = tv[i] ? (int16_t) xs[i] : 0;
-            ty[i] = tv[i] ? (int16_t) ys[i] : 0;
-          }
-          // Для холста /zones — обновляем НЕотфильтрованными (чтобы было видно
-          // саму игнорируемую цель при настройке зоны исключения).
-          wbz::set_live_targets(tx, ty, tv);
-
-          // Зоны исключения — гасят tv[] для целей внутри них, ПЕРЕД тем как
-          // это дойдёт до зонного движка (см. wb_zones.h::apply_exclusion).
-          wbz::apply_exclusion(tx, ty, tv);
-
-          // Пока MQTT не подключён, publish() тихо проваливается, но наши
-          // дедуп-трекеры (zone_pub/home_pub в wb_zones.h) всё равно
-          // пометят состояние как "уже отправлено" — и реальной повторной
-          // отправки после подключения уже не будет. Поэтому просто не
-          // трогаем зонный движок, пока соединения нет.
-          if (!id(mqtt_client).is_connected()) return;
-          wbz::process(id(mqtt_client), "${wb_dev}", tx, ty, tv);
 
 sensor:
   # Все сенсоры радара internal: наружу через MQTT они НЕ публикуются,
   # их состояния читают зонный движок и 1-секундный публикатор ниже.
-  - platform: ld2450
-    ld2450_id: radar
+  - platform: ld2454
+    ld2454_id: radar
     target_count:
       id: tcount
       name: "Targets"
       internal: true
-    target_1:
-      x: { id: t1x, name: "T1X", internal: true }
-      y: { id: t1y, name: "T1Y", internal: true }
-    target_2:
-      x: { id: t2x, name: "T2X", internal: true }
-      y: { id: t2y, name: "T2Y", internal: true }
-    target_3:
-      x: { id: t3x, name: "T3X", internal: true }
-      y: { id: t3y, name: "T3Y", internal: true }
+    target_1_x: { id: t1x, name: "T1X", internal: true }
+    target_1_y: { id: t1y, name: "T1Y", internal: true }
+    target_1_distance: { id: t1distance, name: "T1 Distance", internal: true }
+    target_1_angle: { id: t1angle, name: "T1 Angle", internal: true }
+    target_1_speed: { id: t1speed, name: "T1 Speed", internal: true }
+    target_2_x: { id: t2x, name: "T2X", internal: true }
+    target_2_y: { id: t2y, name: "T2Y", internal: true }
+    target_2_distance: { id: t2distance, name: "T2 Distance", internal: true }
+    target_2_angle: { id: t2angle, name: "T2 Angle", internal: true }
+    target_2_speed: { id: t2speed, name: "T2 Speed", internal: true }
+    target_3_x: { id: t3x, name: "T3X", internal: true }
+    target_3_y: { id: t3y, name: "T3Y", internal: true }
+    target_3_distance: { id: t3distance, name: "T3 Distance", internal: true }
+    target_3_angle: { id: t3angle, name: "T3 Angle", internal: true }
+    target_3_speed: { id: t3speed, name: "T3 Speed", internal: true }
 
   # RSSI — прямо в WB (retained), раз в 60 с
   - platform: wifi_signal
@@ -481,9 +464,10 @@ sensor:
 
 # ---------------- Публикация целей в WB: 1 Гц, только изменения ----------------
 interval:
-  - interval: 1s
+  - interval: 200ms
     then:
       - lambda: |-
+          if (id(radar_online).state) id(last_data_ms) = millis();
           if (!id(mqtt_client).is_connected()) return;
           static std::string prev[3];
           static int prev_cnt = -1;
@@ -623,21 +607,22 @@ script:
 # internal: не задаём статически — реальное значение выставляется в on_boot
 # из NVS (см. wbz::mod_*.ha), см. пояснение в шапке wb_zones.h.
 switch:
-  - platform: ld2450
-    ld2450_id: radar
-    bluetooth:
-      id: bt_switch
-      name: "LD2450 Bluetooth"
-      on_turn_on:
-        - lambda: 'if (wbz::mod_bt.wb) id(mqtt_client).publish("/devices/${wb_dev}/controls/bluetooth", "1", 1, 0, true);'
-      on_turn_off:
-        - lambda: 'if (wbz::mod_bt.wb) id(mqtt_client).publish("/devices/${wb_dev}/controls/bluetooth", "0", 1, 0, true);'
+  # LD2454 has no Bluetooth control. This disabled compatibility entity keeps
+  # existing Wiren Board metadata and automations harmless during migration.
+  - platform: template
+    id: bt_switch
+    name: "LD2454 Bluetooth (unsupported)"
+    internal: true
+    optimistic: true
+
+  - platform: ld2454
+    ld2454_id: radar
     # ВКЛ = до 3 целей одновременно (как сейчас). ВЫКЛ = одноцелевой режим —
     # иногда даёт более стабильные координаты, если у вас почти всегда 1
     # человек в комнате (меньше "прыжков" из-за путаницы между целями).
     multi_target:
       id: multi_switch
-      name: "LD2450 Multi-target"
+      name: "LD2454 Multi-target"
       on_turn_on:
         - lambda: 'if (wbz::mod_multi.wb) id(mqtt_client).publish("/devices/${wb_dev}/controls/multi_target", "1", 1, 0, true);'
       on_turn_off:
@@ -659,58 +644,131 @@ switch:
           wbz::oled_on = false;
           wbz::nvs_put_bool_("oled_on", false);
 
-# ---------------- select: скорость UART и режим родных зон модуля -------------
+# LD2454 keeps its UART at 256000 baud and exposes no hardware zones. The
+# compatibility entities below preserve the old web UI while spatial zones are
+# handled by includes/wb_zones.h.
 select:
-  - platform: ld2450
-    ld2450_id: radar
-    baud_rate:
-      id: baud_select
-      name: "LD2450 Baud Rate"
-      on_value:
-        then:
-          - lambda: |-
-              if (wbz::mod_baud.wb)
-                id(mqtt_client).publish("/devices/${wb_dev}/controls/mod_baud", x, 0, true);
-    zone_type:
-      id: zonetype_select
-      name: "LD2450 Zone Type"
-      on_value:
-        then:
-          - lambda: |-
-              if (wbz::mod_zonetype.wb)
-                id(mqtt_client).publish("/devices/${wb_dev}/controls/mod_zonetype", x, 0, true);
+  - platform: template
+    id: baud_select
+    name: "LD2454 Baud Rate"
+    internal: true
+    optimistic: true
+    options: ["256000"]
+    initial_option: "256000"
+  - platform: template
+    id: zonetype_select
+    name: "LD2454 Native Zones"
+    internal: true
+    optimistic: true
+    options: ["Software zones"]
+    initial_option: "Software zones"
 
 # ---------------- number: presence timeout + координаты 3 родных зон модуля ---
 number:
-  - platform: ld2450
-    ld2450_id: radar
-    presence_timeout:
-      id: presence_number
-      name: "LD2450 Presence Timeout"
-      on_value:
-        then:
-          - lambda: |-
-              if (wbz::mod_presence.wb) {
-                std::string v = to_string((int) x);
-                id(mqtt_client).publish("/devices/${wb_dev}/controls/mod_presence_timeout", v, 0, true);
-              }
-    zone_1: { x1: { id: mz1_x1, name: "LD2450 Zone1 X1" }, y1: { id: mz1_y1, name: "LD2450 Zone1 Y1" },
-              x2: { id: mz1_x2, name: "LD2450 Zone1 X2" }, y2: { id: mz1_y2, name: "LD2450 Zone1 Y2" } }
-    zone_2: { x1: { id: mz2_x1, name: "LD2450 Zone2 X1" }, y1: { id: mz2_y1, name: "LD2450 Zone2 Y1" },
-              x2: { id: mz2_x2, name: "LD2450 Zone2 X2" }, y2: { id: mz2_y2, name: "LD2450 Zone2 Y2" } }
-    zone_3: { x1: { id: mz3_x1, name: "LD2450 Zone3 X1" }, y1: { id: mz3_y1, name: "LD2450 Zone3 Y1" },
-              x2: { id: mz3_x2, name: "LD2450 Zone3 X2" }, y2: { id: mz3_y2, name: "LD2450 Zone3 Y2" } }
+  - platform: template
+    id: presence_number
+    name: "LD2454 Presence Timeout"
+    internal: true
+    optimistic: true
+    min_value: 0
+    max_value: 600
+    step: 1
+    initial_value: 5
+  - platform: template
+    id: mz1_x1
+    internal: true
+    optimistic: true
+    min_value: -600
+    max_value: 600
+    step: 1
+  - platform: template
+    id: mz1_y1
+    internal: true
+    optimistic: true
+    min_value: 0
+    max_value: 600
+    step: 1
+  - platform: template
+    id: mz1_x2
+    internal: true
+    optimistic: true
+    min_value: -600
+    max_value: 600
+    step: 1
+  - platform: template
+    id: mz1_y2
+    internal: true
+    optimistic: true
+    min_value: 0
+    max_value: 600
+    step: 1
+  - platform: template
+    id: mz2_x1
+    internal: true
+    optimistic: true
+    min_value: -600
+    max_value: 600
+    step: 1
+  - platform: template
+    id: mz2_y1
+    internal: true
+    optimistic: true
+    min_value: 0
+    max_value: 600
+    step: 1
+  - platform: template
+    id: mz2_x2
+    internal: true
+    optimistic: true
+    min_value: -600
+    max_value: 600
+    step: 1
+  - platform: template
+    id: mz2_y2
+    internal: true
+    optimistic: true
+    min_value: 0
+    max_value: 600
+    step: 1
+  - platform: template
+    id: mz3_x1
+    internal: true
+    optimistic: true
+    min_value: -600
+    max_value: 600
+    step: 1
+  - platform: template
+    id: mz3_y1
+    internal: true
+    optimistic: true
+    min_value: 0
+    max_value: 600
+    step: 1
+  - platform: template
+    id: mz3_x2
+    internal: true
+    optimistic: true
+    min_value: -600
+    max_value: 600
+    step: 1
+  - platform: template
+    id: mz3_y2
+    internal: true
+    optimistic: true
+    min_value: 0
+    max_value: 600
+    step: 1
 
 # ---------------- button: factory reset / restart модуля ----------------------
 button:
-  - platform: ld2450
-    ld2450_id: radar
+  - platform: ld2454
+    ld2454_id: radar
     factory_reset:
       id: factory_btn
-      name: "LD2450 Factory Reset"
+      name: "LD2454 Factory Reset"
     restart:
       id: restart_btn
-      name: "LD2450 Restart"
+      name: "LD2454 Restart"
 
 # ---------------- Всё ниже — как в v4.1 (OLED + DIN) + провижининг-кнопка -----
 binary_sensor:
@@ -771,34 +829,37 @@ binary_sensor:
     name: "Кто-то дома"
     device_class: occupancy
 
-  # Встроенные в сам модуль индикаторы (движение/неподвижность) — read-only,
-  # модуль считает их сам.
-  - platform: ld2450
-    ld2450_id: radar
-    has_target:
+  # LD2454 tracking state. These are also surfaced in the existing WB web UI.
+  - platform: ld2454
+    ld2454_id: radar
+    presence:
       id: has_target_bs
-      name: "LD2450 Has Target"
+      name: "LD2454 Has Target"
       on_state:
         then:
           - lambda: |-
               if (wbz::mod_has_t.wb)
                 id(mqtt_client).publish("/devices/${wb_dev}/controls/mod_has_target", x ? "1" : "0", 1, 0, true);
-    has_moving_target:
+    moving_presence:
       id: has_moving_bs
-      name: "LD2450 Has Moving Target"
+      name: "LD2454 Has Moving Target"
       on_state:
         then:
           - lambda: |-
               if (wbz::mod_has_m.wb)
                 id(mqtt_client).publish("/devices/${wb_dev}/controls/mod_has_moving", x ? "1" : "0", 1, 0, true);
-    has_still_target:
+    still_presence:
       id: has_still_bs
-      name: "LD2450 Has Still Target"
+      name: "LD2454 Has Still Target"
       on_state:
         then:
           - lambda: |-
               if (wbz::mod_has_s.wb)
                 id(mqtt_client).publish("/devices/${wb_dev}/controls/mod_has_still", x ? "1" : "0", 1, 0, true);
+    online:
+      id: radar_online
+      name: "LD2454 Online"
+      internal: true
 
   - platform: gpio
     id: din8
