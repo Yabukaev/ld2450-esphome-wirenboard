@@ -308,20 +308,31 @@ class ProvisionSaveHandler : public esphome::web_server_idf::AsyncWebHandler {
   void handleRequest(esphome::web_server_idf::AsyncWebServerRequest *request) override { handle_save(request); }
 };
 
-// Captive-portal auto-open: while NOT yet provisioned, redirect every
-// unmatched GET request to /wbprovision. This is what makes phones/laptops
-// pop up "Sign in to network" automatically when joining the setup AP — OS
-// captive-portal probes (Android /generate_204, Apple /hotspot-detect.html,
-// Windows /connecttest.txt, etc.) all land here, get a 302 instead of their
-// expected "no portal" response, and the OS opens its captive-portal browser
-// pointed at our form. Registered LAST in register_routes() below, so the
-// two exact-path handlers above (form/save) are always checked first and
-// this never shadows them. Once provisioned, this handler goes fully
-// dormant (canHandle() always false) and normal routing resumes untouched.
+// Разрешить/запретить captive-redirect отдельно от is_provisioned(). Нужно
+// для устройств с зашитыми в компиляцию WiFi/MQTT (см. hsens-prod.yaml) —
+// там is_provisioned() навсегда false (провижининг через форму никогда не
+// используется), и без этого флага catch-all держал бы /zones /general /ha
+// заблокированными НАВСЕГДА, редиректя вообще всё на /wbprovision. Вызвать
+// wbprov::set_captive_redirect_enabled(false) ДО register_routes(), если
+// устройство не предполагает провижининг через форму.
+static bool captive_redirect_enabled_ = true;
+inline void set_captive_redirect_enabled(bool en) { captive_redirect_enabled_ = en; }
+
+// Captive-portal auto-open: while NOT yet provisioned (и пока не отключено
+// выше), redirect every unmatched GET request to /wbprovision. This is what
+// makes phones/laptops pop up "Sign in to network" automatically when
+// joining the setup AP — OS captive-portal probes (Android /generate_204,
+// Apple /hotspot-detect.html, Windows /connecttest.txt, etc.) all land here,
+// get a 302 instead of their expected "no portal" response, and the OS opens
+// its captive-portal browser pointed at our form. Registered LAST in
+// register_routes() below, so the two exact-path handlers above (form/save)
+// are always checked first and this never shadows them. Once provisioned
+// (or explicitly disabled), this handler goes fully dormant (canHandle()
+// always false) and normal routing resumes untouched.
 class SetupCatchAllHandler : public esphome::web_server_idf::AsyncWebHandler {
  public:
   bool canHandle(esphome::web_server_idf::AsyncWebServerRequest *request) const override {
-    return !is_provisioned() && request->method() == HTTP_GET;
+    return captive_redirect_enabled_ && !is_provisioned() && request->method() == HTTP_GET;
   }
   void handleRequest(esphome::web_server_idf::AsyncWebServerRequest *request) override {
     request->redirect("/wbprovision");
